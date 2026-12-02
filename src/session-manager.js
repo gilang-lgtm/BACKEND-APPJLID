@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import makeWASocket, { DisconnectReason, useMultiFileAuthState } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState } from '@whiskeysockets/baileys';
 import { config } from './config.js';
 import { extractLead } from './extractor.js';
 import { publishServerHeartbeat, publishSessionDoc, recordMessageOnce, upsertLead } from './firestore-leads.js';
@@ -37,6 +37,23 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ------------------------------------------------------------
 const WA_DEBUG = process.env.WA_DEBUG === '1';                                   // log detail per pesan
 const QR_IDLE_TIMEOUT_MS = Number(process.env.QR_IDLE_TIMEOUT_MS || 90000);      // berhenti auto-QR kalau tidak ada yang minta
+// Kode 405 = WhatsApp menolak karena versi protokol WA Web yang dipakai Baileys sudah usang.
+// Ambil versi terbaru dari WhatsApp (di-cache 6 jam, dipakai bersama semua sesi).
+let waVersionCache = null;
+async function getWaVersion() {
+  if (waVersionCache && Date.now() - waVersionCache.at < 6 * 3600 * 1000) return waVersionCache.version;
+  try {
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    if (Array.isArray(version) && version.length === 3) {
+      waVersionCache = { version, at: Date.now() };
+      log('WA', `versi WhatsApp Web ${version.join('.')}${isLatest ? '' : ' (fallback bawaan)'}`);
+      return version;
+    }
+  } catch (err) {
+    logError('WA', 'Gagal ambil versi WhatsApp terbaru', err);
+  }
+  return waVersionCache?.version; // undefined -> pakai bawaan Baileys
+}
 const RECONNECT_BASE_MS = Number(process.env.RECONNECT_BASE_MS || 3000);         // jeda reconnect pertama
 const RECONNECT_MAX_MS = Number(process.env.RECONNECT_MAX_MS || 120000);         // jeda reconnect terpanjang (2 menit)
 const STABLE_AFTER_MS = Number(process.env.STABLE_AFTER_MS || 60000);            // terhubung selama ini = dianggap stabil
@@ -358,7 +375,9 @@ async function startSocket(session, folder) {
     // `creds.registered` = penanda resmi Baileys bahwa pairing pernah berhasil.
     if (state.creds?.registered) session.hasEverConnected = true;
 
+    const waVersion = await getWaVersion();
     const sock = makeWASocket({
+      ...(waVersion ? { version: waVersion } : {}),
       auth: state,
       logger: baileysLogger,
       printQRInTerminal: false,
