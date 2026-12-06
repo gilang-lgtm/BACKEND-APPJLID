@@ -7,7 +7,7 @@
   "scripts": { "start": "node src/server.js", "dev": "node --watch src/server.js" },
   "engines": { "node": ">=20.0.0" },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.18",
+    "@whiskeysockets/baileys": "7.1.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "firebase-admin": "^13.0.2",
