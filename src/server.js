@@ -60,14 +60,7 @@ const STATE_FILE_PATH = resolveStateFilePath();
 const LOG_FILE_PATH = process.env.LOG_FILE_PATH || path.join(path.dirname(STATE_FILE_PATH), "terminal-events.log");
 const MAX_LOG_BYTES = Number(process.env.MAX_LOG_BYTES || 5 * 1024 * 1024);
 
-const LIVE_PRICE_API_KEY = String(
-  process.env.FINNHUB_API_KEY || process.env.LIVE_PRICE_API_KEY || ""
-).trim();
-const LIVE_PRICE_PROVIDER = String(
-  process.env.LIVE_PRICE_PROVIDER || "finnhub"
-)
-  .trim()
-  .toLowerCase();
+const LIVE_PRICE_API_KEY = String(process.env.FINNHUB_API_KEY || "").trim();
 const LIVE_POLL_INTERVAL_MS = Math.max(1500, Number(process.env.LIVE_POLL_INTERVAL_MS || 2500));
 const EXECUTION_MODE = String(process.env.EXECUTION_MODE || process.env.EXECUTION || "paper").trim().toLowerCase();
 
@@ -328,7 +321,6 @@ let lastWsTickAt = { "XAU/USD": 0, "BTC/USD": 0 };
 let liveFeedSourceBySymbol = { "XAU/USD": "SIMULATION", "BTC/USD": "SIMULATION" };
 
 let priceWs = null;
-let wsPingTimer = null;
 let wsReconnectTimer = null;
 let isShuttingDown = false;
 
@@ -1228,7 +1220,6 @@ function applyIncomingPrice(newPrice, sourceName = "MT5_XAU_LIVE", symbol = "XAU
   monitorAllAccountsPositions();
 }
 
-/* ================= FINNHUB / TWELVEDATA REALTIME WEBSOCKET + REST BACKUP ================= */
 function mapProviderSymbolToInternal(rawSymbol) {
   const clean = String(rawSymbol || "").trim().toUpperCase();
   if (clean.includes("BTC") || clean === SYMBOL_SPECS["BTC/USD"].finnhubSymbol.toUpperCase()) {
@@ -1243,7 +1234,7 @@ function mapProviderSymbolToInternal(rawSymbol) {
 function connectRealtimePriceWebSocket() {
   if (!LIVE_PRICE_API_KEY || isShuttingDown) return;
   if (typeof globalThis.WebSocket !== "function") {
-    writeVpsLog("WARN", "PRICE_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan REST/MT5 feed");
+    writeVpsLog("WARN", "PRICE_WS", "Native WebSocket tidak tersedia di runtime ini, mengandalkan MT5 feed");
     return;
   }
 
@@ -1251,26 +1242,12 @@ function connectRealtimePriceWebSocket() {
     try { priceWs.close(); } catch {}
     priceWs = null;
   }
-  if (wsPingTimer) {
-    clearInterval(wsPingTimer);
-    wsPingTimer = null;
-  }
 
-  const useTwelveData = LIVE_PRICE_PROVIDER === "twelvedata";
-  const wsUrl = useTwelveData
-    ? `wss://ws.twelvedata.com/v1/quotes/price?apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`
-    : `wss://ws.finnhub.io?token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-
+  const wsUrl = `wss://ws.finnhub.io?token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
   const fhXau = SYMBOL_SPECS["XAU/USD"].finnhubSymbol;
   const fhBtc = SYMBOL_SPECS["BTC/USD"].finnhubSymbol;
 
-  writeVpsLog(
-    "INFO",
-    "PRICE_WS",
-    useTwelveData
-      ? "Menghubungkan ke Twelve Data WebSocket (XAU/USD & BTC/USD)..."
-      : `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau} & ${fhBtc})...`
-  );
+  writeVpsLog("INFO", "PRICE_WS", `Menghubungkan ke Finnhub Real-Time WebSocket (${fhXau} & ${fhBtc})...`);
 
   const ws = new globalThis.WebSocket(wsUrl);
   priceWs = ws;
@@ -1278,27 +1255,10 @@ function connectRealtimePriceWebSocket() {
   ws.addEventListener("open", () => {
     writeVpsLog("INFO", "PRICE_WS", "WebSocket terhubung, mengirim subscribe simbol...");
     try {
-      if (useTwelveData) {
-        ws.send(JSON.stringify({
-          action: "subscribe",
-          params: { symbols: "XAU/USD,BTC/USD" },
-        }));
-      } else {
-        for (const subSym of [fhXau, fhBtc]) {
-          ws.send(JSON.stringify({ type: "subscribe", symbol: subSym }));
-        }
+      for (const subSym of [fhXau, fhBtc]) {
+        ws.send(JSON.stringify({ type: "subscribe", symbol: subSym }));
       }
     } catch {}
-
-    if (useTwelveData) {
-      wsPingTimer = setInterval(() => {
-        if (ws.readyState === 1) {
-          try {
-            ws.send(JSON.stringify({ action: "heartbeat" }));
-          } catch {}
-        }
-      }, 8000);
-    }
   });
 
   ws.addEventListener("message", (event) => {
@@ -1308,16 +1268,6 @@ function connectRealtimePriceWebSocket() {
     try {
       const rawText = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
       const msg = JSON.parse(rawText);
-
-      if (useTwelveData) {
-        if (msg.event === "price" && msg.price !== undefined && !Number.isNaN(Number(msg.price))) {
-          const sym = normalizeSymbol(msg.symbol || state.activeSymbol);
-          if (sym === "XAU/USD" && Date.now() - (lastMt5SymbolTickAt["XAU/USD"] || 0) < 10000) return;
-          lastWsTickAt[sym] = Date.now();
-          applyIncomingPrice(Number(msg.price), "TWELVEDATA_WS", sym);
-        }
-        return;
-      }
 
       if (msg.type === "trade" && Array.isArray(msg.data) && msg.data.length > 0) {
         const latestBySym = {};
@@ -1331,7 +1281,7 @@ function connectRealtimePriceWebSocket() {
           }
         }
         for (const [sym, info] of Object.entries(latestBySym)) {
-          if (sym === "XAU/USD" && Date.now() - (lastMt5SymbolTickAt["XAU/USD"] || 0) < 10000) continue;
+          if (Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000) continue;
           lastWsTickAt[sym] = Date.now();
           applyIncomingPrice(info.price, "FINNHUB_WS", sym);
         }
@@ -1342,10 +1292,6 @@ function connectRealtimePriceWebSocket() {
   });
 
   ws.addEventListener("close", (event) => {
-    if (wsPingTimer) {
-      clearInterval(wsPingTimer);
-      wsPingTimer = null;
-    }
     if (!isShuttingDown) {
       writeVpsLog("WARN", "PRICE_WS", `WebSocket tertutup (${event?.code || 0}), reconnect dalam 2 detik`);
       wsReconnectTimer = setTimeout(connectRealtimePriceWebSocket, 2000);
@@ -1363,24 +1309,20 @@ async function fetchRealtimeRestBackup() {
   if (activeAcc.isPaused) return;
 
   const sym = normalizeSymbol(state.activeSymbol);
-  if (sym === "XAU/USD" && Date.now() - (lastMt5SymbolTickAt["XAU/USD"] || 0) < 10000) return;
+  if (Date.now() - (lastMt5SymbolTickAt[sym] || 0) < 10000) return;
 
   const spec = getSymbolSpec(sym);
   if (Date.now() - (lastWsTickAt[sym] || 0) < 1500) return;
 
   try {
-    const useTwelveData = LIVE_PRICE_PROVIDER === "twelvedata";
-    const endpoint = useTwelveData
-      ? `https://api.twelvedata.com/price?symbol=${encodeURIComponent(sym)}&apikey=${encodeURIComponent(LIVE_PRICE_API_KEY)}`
-      : `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(spec.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
-
+    const endpoint = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(spec.finnhubSymbol)}&token=${encodeURIComponent(LIVE_PRICE_API_KEY)}`;
     const res = await fetch(endpoint);
     if (!res.ok) return;
     const data = await res.json();
-    const rawPrice = useTwelveData ? data?.price : data?.c;
+    const rawPrice = data?.c;
 
     if (rawPrice !== undefined && Number(rawPrice) > 0 && !Number.isNaN(Number(rawPrice))) {
-      applyIncomingPrice(Number(rawPrice), useTwelveData ? "TWELVEDATA_REST" : "FINNHUB_REST", sym);
+      applyIncomingPrice(Number(rawPrice), "FINNHUB_REST", sym);
     }
   } catch (err) {
     writeVpsLog("ERROR", "PRICE_REST", `Gagal mengambil harga REST ${sym}`, { error: err.message });
@@ -1845,7 +1787,6 @@ writeVpsLog("INFO", "BOOT", `Server berjalan di port ${PORT}`, {
   stateFile: STATE_FILE_PATH,
   activeSymbol: state.activeSymbol,
   executionMode: EXECUTION_MODE,
-  feedProvider: LIVE_PRICE_PROVIDER,
   feedKeyConfigured: Boolean(LIVE_PRICE_API_KEY),
   minAiScore: MIN_AI_SCORE,
   logFile: LOG_FILE_PATH,
@@ -1860,7 +1801,6 @@ setInterval(advanceMarketTick, 800);
 
 process.on("SIGTERM", () => {
   isShuttingDown = true;
-  if (wsPingTimer) clearInterval(wsPingTimer);
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
   if (priceWs) {
     try { priceWs.close(); } catch {}
